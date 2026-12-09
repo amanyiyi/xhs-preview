@@ -13,14 +13,8 @@ app.use(express.json({ limit: '1mb' }));
 
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'Content-Type, Authorization'
-  );
-  res.setHeader(
-    'Access-Control-Allow-Methods',
-    'GET, POST, OPTIONS'
-  );
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Cache-Control', 'no-store');
 
   if (req.method === 'OPTIONS') {
@@ -106,6 +100,7 @@ function isXhsHost(hostname) {
 
   return (
     host === 'xhslink.cn' ||
+    host === 'xhslink.com' ||
     host === 'xiaohongshu.com' ||
     host === 'www.xiaohongshu.com' ||
     host.endsWith('.xiaohongshu.com') ||
@@ -122,6 +117,7 @@ async function request(url, options = {}) {
 
   try {
     return await fetch(url, {
+      redirect: 'follow',
       ...options,
       signal: controller.signal
     });
@@ -142,7 +138,7 @@ function findXhsUrl(messages) {
         : JSON.stringify(message.content || '');
 
     const matches = text.match(
-      /https?:\/\/(?:xhslink\.cn|(?:www\.)?xiaohongshu\.com)\/[^\s"'<>]+/gi
+      /https?:\/\/(?:xhslink\.cn|xhslink\.com|(?:www\.)?xiaohongshu\.com)\/[^\s"'<>]+/gi
     );
 
     if (matches && matches.length > 0) {
@@ -240,7 +236,7 @@ async function parseXhs(url) {
   const response = await request(inputUrl.toString(), {
     headers: {
       'User-Agent':
-        'Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
       'Cache-Control': 'no-cache',
       Pragma: 'no-cache'
     }
@@ -363,7 +359,7 @@ async function imageToBase64(url) {
   const response = await request(imageUrl.toString(), {
     headers: {
       'User-Agent':
-        'Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1'
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
     }
   });
 
