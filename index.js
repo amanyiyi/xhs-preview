@@ -64,6 +64,25 @@ function requireProxyKey(req, res, next) {
   next();
 }
 
+function sendJsonRpc(res, id, result) {
+  res.json({
+    jsonrpc: '2.0',
+    id,
+    result
+  });
+}
+
+function sendJsonRpcError(res, id, code, message) {
+  res.status(200).json({
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: {
+      code,
+      message
+    }
+  });
+}
+
 function normalizeUrl(value) {
   if (typeof value !== 'string' || !value.trim()) {
     return null;
@@ -192,6 +211,25 @@ function readMeta(html, key) {
   return '';
 }
 
+function findComments(data, state) {
+  const candidates = [
+    data?.comments,
+    data?.commentList,
+    state?.comment?.data?.comments,
+    state?.comment?.data?.commentList,
+    state?.commentData?.comments,
+    state?.comments
+  ];
+
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) {
+      return candidate;
+    }
+  }
+
+  return [];
+}
+
 async function parseXhs(url) {
   const inputUrl = normalizeUrl(url);
 
@@ -202,7 +240,9 @@ async function parseXhs(url) {
   const response = await request(inputUrl.toString(), {
     headers: {
       'User-Agent':
-        'Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1'
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+      'Cache-Control': 'no-cache',
+      Pragma: 'no-cache'
     }
   });
 
@@ -229,7 +269,11 @@ async function parseXhs(url) {
 
   let data =
     state?.noteData?.data?.noteData ||
-    state?.noteData?.normalNotePreloadData;
+    state?.noteData?.normalNotePreloadData ||
+    state?.noteData?.data?.note ||
+    state?.note?.data?.note ||
+    state?.note?.noteData ||
+    state?.noteData;
 
   if (!data) {
     const title =
@@ -268,37 +312,38 @@ async function parseXhs(url) {
       })
       .filter(Boolean) || [];
 
-const rawComments =
-  data.comments ||
-  data.commentList ||
-  state?.comment?.data?.comments ||
-  state?.comment?.data?.commentList ||
-  state?.commentData?.comments ||
-  state?.comments ||
-  [];
+  const rawComments = findComments(data, state);
 
-const comments = rawComments
-  .slice(0, 50)
-  .map((comment) => ({
-    user:
-      comment.user?.nickname ||
-      comment.user?.name ||
-      comment.nickname ||
-      '',
-    content:
-      comment.content ||
-      comment.text ||
-      comment.comment ||
-      '',
-    ipLocation: comment.ipLocation || ''
-  }))
-  .filter((comment) => comment.content);
+  const comments = rawComments
+    .slice(0, 50)
+    .map((comment) => ({
+      user:
+        comment.user?.nickname ||
+        comment.user?.name ||
+        comment.nickname ||
+        '',
+      content:
+        comment.content ||
+        comment.text ||
+        comment.comment ||
+        '',
+      ipLocation: comment.ipLocation || ''
+    }))
+    .filter((comment) => comment.content);
 
   return {
     url: finalUrl.toString(),
     title: data.title || '',
-    author: data.user?.nickname || '',
-    desc: data.desc || '',
+    author:
+      data.user?.nickname ||
+      data.user?.name ||
+      '',
+    desc:
+      data.desc ||
+      data.description ||
+      data.noteDesc ||
+      data.content ||
+      '',
     images,
     imageCount: images.length,
     likedCount: data.likedCount || 0,
@@ -315,7 +360,12 @@ async function imageToBase64(url) {
     return null;
   }
 
-  const response = await request(imageUrl.toString());
+  const response = await request(imageUrl.toString(), {
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1'
+    }
+  });
 
   if (!response.ok) {
     return null;
@@ -368,25 +418,25 @@ async function buildXhsMessage(url, question) {
 
   const commentText = note.comments
     .map((comment) => {
-      return `${comment.user}: ${comment.content}`;
+      return `${comment.user || '匿名'}: ${comment.content}`;
     })
     .join('\n');
 
   const text = [
-  '重要说明：下面的内容已经由服务器成功抓取并提供给你。',
-  '你不需要打开原链接，也不要说自己无法访问链接。',
-  '请直接根据下面的标题、正文、图片和评论回答用户问题。',
-  '如果正文有内容，必须承认你已经收到了正文。',
-  '如果作者或评论为空，只说明该字段没有抓取到，不要否认已经收到其他内容。',
-  '',
-  `标题：${note.title}`,
-  `作者：${note.author}`,
-  `正文：${note.desc}`,
-  `评论区：${commentText}`,
-  `原链接：${note.url}`,
-  '',
-  `用户问题：${question}`
-].join('\n');
+    '重要说明：下面的内容已经由服务器成功抓取并提供给你。',
+    '你不需要打开原链接，也不要说自己无法访问链接。',
+    '请直接根据下面的标题、正文、图片和评论回答用户问题。',
+    '如果正文有内容，必须承认你已经收到了正文。',
+    '如果作者或评论为空，只说明该字段没有抓取到，不要否认已经收到其他内容。',
+    '',
+    `标题：${note.title}`,
+    `作者：${note.author || '未抓取到'}`,
+    `正文：${note.desc || '未抓取到'}`,
+    `评论区内容：${commentText || '暂时没有抓取到评论'}`,
+    `原链接：${note.url}`,
+    '',
+    `用户问题：${question}`
+  ].join('\n');
 
   return [
     {
@@ -395,6 +445,178 @@ async function buildXhsMessage(url, question) {
     },
     ...imageBlocks
   ];
+}
+
+function mcpText(note) {
+  const comments = note.comments
+    .map((comment) => {
+      return `${comment.user || '匿名'}：${comment.content}`;
+    })
+    .join('\n');
+
+  return [
+    '以下是服务器已经抓取的小红书笔记内容，请直接阅读，不要尝试打开原链接。',
+    `标题：${note.title}`,
+    `作者：${note.author || '未抓取到'}`,
+    `正文：${note.desc || '未抓取到'}`,
+    `评论区：${comments || '未抓取到评论'}`,
+    `图片数量：${note.images.length}`,
+    `原链接：${note.url}`
+  ].join('\n');
+}
+
+async function handleMcp(req, res) {
+  const authorization = req.headers.authorization || '';
+
+  if (!PROXY_API_KEY) {
+    return sendJsonRpcError(
+      res,
+      req.body?.id,
+      -32000,
+      'PROXY_API_KEY is not configured'
+    );
+  }
+
+  if (authorization !== `Bearer ${PROXY_API_KEY}`) {
+    return sendJsonRpcError(
+      res,
+      req.body?.id,
+      -32001,
+      'Invalid API key'
+    );
+  }
+
+  const {
+    id,
+    method,
+    params = {}
+  } = req.body || {};
+
+  if (
+    id === undefined &&
+    method?.startsWith('notifications/')
+  ) {
+    return res.sendStatus(202);
+  }
+
+  if (method === 'initialize') {
+    return sendJsonRpc(res, id, {
+      protocolVersion:
+        params.protocolVersion || '2025-06-18',
+      capabilities: {
+        tools: {}
+      },
+      serverInfo: {
+        name: 'xhs-preview',
+        version: '1.0.0'
+      }
+    });
+  }
+
+  if (method === 'ping') {
+    return sendJsonRpc(res, id, {});
+  }
+
+  if (method === 'tools/list') {
+    return sendJsonRpc(res, id, {
+      tools: [
+        {
+          name: 'xhs_parse',
+          description:
+            '读取小红书链接的标题、正文、作者、图片和评论。把用户分享的小红书链接传给 url。',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              url: {
+                type: 'string',
+                description:
+                  '小红书链接，例如 https://xhslink.cn/o/xxxx'
+              },
+              includeImages: {
+                type: 'boolean',
+                description:
+                  '是否返回图片，默认 true'
+              }
+            },
+            required: ['url']
+          }
+        }
+      ]
+    });
+  }
+
+  if (method === 'tools/call') {
+    if (params.name !== 'xhs_parse') {
+      return sendJsonRpcError(
+        res,
+        id,
+        -32602,
+        'Unknown tool'
+      );
+    }
+
+    try {
+      const url = params.arguments?.url;
+      const note = await parseXhs(url);
+
+      if (!note) {
+        throw new Error('Invalid Xiaohongshu URL');
+      }
+
+      const includeImages =
+        params.arguments?.includeImages !== false;
+
+      const content = [
+        {
+          type: 'text',
+          text: mcpText(note)
+        }
+      ];
+
+      if (includeImages) {
+        const imageData =
+          (
+            await Promise.all(
+              note.images
+                .slice(0, 10)
+                .map(imageToBase64)
+            )
+          ).filter(Boolean);
+
+        for (const image of imageData) {
+          content.push({
+            type: 'image',
+            data: image.base64,
+            mimeType: image.mime
+          });
+        }
+      }
+
+      return sendJsonRpc(res, id, {
+        content,
+        structuredContent: {
+          note
+        }
+      });
+    } catch (error) {
+      return sendJsonRpc(res, id, {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `读取小红书失败：${error.message}`
+          }
+        ]
+      });
+    }
+  }
+
+  return sendJsonRpcError(
+    res,
+    id,
+    -32601,
+    `Method not found: ${method}`
+  );
 }
 
 async function chatHandler(req, res) {
@@ -588,6 +810,8 @@ app.post('/api/xhs-images', async (req, res) => {
     });
   }
 });
+
+app.post('/mcp', handleMcp);
 
 app.post(
   '/v1/deepseek/chat/completions',
