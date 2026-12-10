@@ -4,20 +4,18 @@ const fetch = require('node-fetch');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-const AI_BASE_URL = (process.env.AI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
-const AI_API_KEY = process.env.AI_API_KEY || '';
-const AI_MODEL = process.env.AI_MODEL || '';
 const PROXY_API_KEY = process.env.PROXY_API_KEY || '';
-
-const REQUEST_TIMEOUT_MS = 15000;
-const MAX_IMAGE_COUNT = 20;
+const REQUEST_TIMEOUT = 15000;
+const MAX_IMAGES = 20;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 const XHS_HOSTS = new Set([
   'xhslink.cn',
   'xhslink.com',
   'xiaohongshu.com',
-  'www.xiaohongshu.com'
+  'www.xiaohongshu.com',
+  'rednote.com',
+  'www.rednote.com'
 ]);
 
 app.use(express.json({ limit: '1mb' }));
@@ -25,9 +23,9 @@ app.use(express.static('public'));
 
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Cache-Control', 'no-store');
 
   if (req.method === 'OPTIONS') {
     return res.sendStatus(204);
@@ -36,33 +34,19 @@ app.use((req, res, next) => {
   next();
 });
 
-function getProviderConfig(pathname) {
-  if (pathname.startsWith('/v1/deepseek')) {
-    return {
-      baseUrl: (
-        process.env.DEEPSEEK_BASE_URL ||
-        'https://api.deepseek.com'
-      ).replace(/\/$/, ''),
-      apiKey: process.env.DEEPSEEK_API_KEY || '',
-      model: process.env.DEEPSEEK_MODEL || 'deepseek-flash'
-    };
-  }
-
+function getProvider(pathname) {
   if (pathname.startsWith('/v1/openai')) {
     return {
-      baseUrl: (
-        process.env.OPENAI_BASE_URL ||
-        'https://api.openai.com/v1'
-      ).replace(/\/$/, ''),
+      baseUrl: (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, ''),
       apiKey: process.env.OPENAI_API_KEY || '',
       model: process.env.OPENAI_MODEL || ''
     };
   }
 
   return {
-    baseUrl: AI_BASE_URL,
-    apiKey: AI_API_KEY,
-    model: AI_MODEL
+    baseUrl: (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/$/, ''),
+    apiKey: process.env.DEEPSEEK_API_KEY || '',
+    model: process.env.DEEPSEEK_MODEL || 'deepseek-flash'
   };
 }
 
@@ -73,34 +57,13 @@ function requireProxyKey(req, res, next) {
     });
   }
 
-  const authorization = req.headers.authorization || '';
-
-  if (authorization !== `Bearer ${PROXY_API_KEY}`) {
+  if (req.headers.authorization !== `Bearer ${PROXY_API_KEY}`) {
     return res.status(401).json({
       error: 'Invalid API key'
     });
   }
 
   next();
-}
-
-function sendJsonRpc(res, id, result) {
-  res.json({
-    jsonrpc: '2.0',
-    id,
-    result
-  });
-}
-
-function sendJsonRpcError(res, id, code, message) {
-  res.status(200).json({
-    jsonrpc: '2.0',
-    id: id ?? null,
-    error: {
-      code,
-      message
-    }
-  });
 }
 
 function normalizeUrl(value) {
@@ -115,11 +78,9 @@ function normalizeUrl(value) {
         : value.trim()
     );
 
-    if (!['http:', 'https:'].includes(url.protocol)) {
-      return null;
-    }
-
-    return url;
+    return ['http:', 'https:'].includes(url.protocol)
+      ? url
+      : null;
   } catch {
     return null;
   }
@@ -131,17 +92,19 @@ function isAllowedXhsHost(hostname) {
   return (
     XHS_HOSTS.has(host) ||
     host.endsWith('.xiaohongshu.com') ||
+    host.endsWith('.xhslink.com') ||
+    host.endsWith('.rednote.com') ||
     host.endsWith('.xhscdn.com')
   );
 }
 
-function extractXhsUrlFromText(value) {
-  if (typeof value !== 'string') {
+function extractXhsUrl(text) {
+  if (typeof text !== 'string') {
     return null;
   }
 
-  const matches = value.match(
-    /https?:\/\/(?:xhslink\.cn|xhslink\.com|(?:www\.)?xiaohongshu\.com)(?:\/[^\s"'<>]*)?/gi
+  const matches = text.match(
+    /https?:\/\/(?:[\w-]+\.)?(?:xhslink\.cn|xhslink\.com|xiaohongshu\.com|rednote\.com)(?:\/[^\s"'<>]*)?/gi
   );
 
   if (!matches || matches.length === 0) {
@@ -152,7 +115,7 @@ function extractXhsUrlFromText(value) {
     .replace(/[),.，。！？；：】）》]+$/, '');
 }
 
-function extractXhsUrl(messages) {
+function extractLatestMessageUrl(messages) {
   for (const message of [...messages].reverse()) {
     if (message.role !== 'user') {
       continue;
@@ -163,7 +126,7 @@ function extractXhsUrl(messages) {
         ? message.content
         : JSON.stringify(message.content || '');
 
-    const url = extractXhsUrlFromText(text);
+    const url = extractXhsUrl(text);
 
     if (url) {
       return url;
@@ -181,12 +144,12 @@ function extractNoteId(url) {
   return match?.[1] || '';
 }
 
-async function fetchWithTimeout(url, options = {}) {
+async function request(url, options = {}) {
   const controller = new AbortController();
 
-  const timeout = setTimeout(() => {
+  const timer = setTimeout(() => {
     controller.abort();
-  }, REQUEST_TIMEOUT_MS);
+  }, REQUEST_TIMEOUT);
 
   try {
     return await fetch(url, {
@@ -195,13 +158,12 @@ async function fetchWithTimeout(url, options = {}) {
       signal: controller.signal
     });
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(timer);
   }
 }
 
 function readInitialState(html) {
-  const marker = /window\.__INITIAL_STATE__\s*=\s*/;
-  const match = marker.exec(html);
+  const match = /window\.__INITIAL_STATE__\s*=\s*/.exec(html);
 
   if (!match || match.index === undefined) {
     return null;
@@ -241,8 +203,7 @@ function readInitialState(html) {
       depth -= 1;
 
       if (depth === 0) {
-        const jsonText = html.slice(firstBrace, i + 1);
-        return JSON.parse(jsonText);
+        return JSON.parse(html.slice(firstBrace, i + 1));
       }
     }
   }
@@ -251,17 +212,16 @@ function readInitialState(html) {
 }
 
 function readMeta(html, name) {
-  const escapedName = name.replace(
-    /[.*+?^${}()|[\]\\]/g,
-    '\\$&'
+  const safeName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  const match = html.match(
+    new RegExp(
+      `<meta[^>]+(?:name|property)=["']${safeName}["'][^>]+content=["']([^"']*)["']`,
+      'i'
+    )
   );
 
-  const pattern = new RegExp(
-    `<meta[^>]+(?:name|property)=["']${escapedName}["'][^>]+content=["']([^"']*)["']`,
-    'i'
-  );
-
-  return html.match(pattern)?.[1] || '';
+  return match?.[1] || '';
 }
 
 function findComments(data, state) {
@@ -274,62 +234,50 @@ function findComments(data, state) {
     state?.comments
   ];
 
-  for (const candidate of candidates) {
-    if (Array.isArray(candidate)) {
-      return candidate;
-    }
-  }
-
-  return [];
+  return candidates.find(Array.isArray) || [];
 }
 
-async function parseXhsNote(input) {
-  const extractedUrl = extractXhsUrlFromText(input) || input;
-  const inputUrl = normalizeUrl(extractedUrl);
+async function parseXhs(urlOrText) {
+  const cleanUrl = extractXhsUrl(urlOrText) || urlOrText;
+  const inputUrl = normalizeUrl(cleanUrl);
 
   if (!inputUrl || !isAllowedXhsHost(inputUrl.hostname)) {
     throw new Error('Only Xiaohongshu URLs are supported');
   }
 
-  const response = await fetchWithTimeout(
-    inputUrl.toString(),
-    {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
-        Accept:
-          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
-        'Sec-Fetch-Site': 'none',
-        'Sec-Fetch-Mode': 'navigate',
-        'Sec-Fetch-Dest': 'document',
-        'Cache-Control': 'no-cache',
-        Pragma: 'no-cache'
-      }
+  const response = await request(inputUrl.toString(), {
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+      Accept:
+        'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
+      'Sec-Fetch-Site': 'none',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Dest': 'document',
+      'Cache-Control': 'no-cache',
+      Pragma: 'no-cache'
     }
-  );
+  });
 
   if (!response.ok) {
-    throw new Error(
-      `Xiaohongshu returned HTTP ${response.status}`
-    );
+    throw new Error(`Xiaohongshu returned HTTP ${response.status}`);
   }
 
   const html = await response.text();
+  const metaUrl = readMeta(html, 'og:url');
 
-  const pageUrl = readMeta(html, 'og:url');
-
-  const resolvedUrl =
-    normalizeUrl(pageUrl) ||
+  const finalUrl =
+    normalizeUrl(metaUrl) ||
     normalizeUrl(response.url) ||
     inputUrl;
 
-  if (!isAllowedXhsHost(resolvedUrl.hostname)) {
+  if (!isAllowedXhsHost(finalUrl.hostname)) {
     throw new Error('Redirected to an unsupported host');
   }
 
   const noteId =
-    extractNoteId(resolvedUrl.toString()) ||
+    extractNoteId(finalUrl.toString()) ||
     extractNoteId(inputUrl.toString());
 
   let state = null;
@@ -337,13 +285,10 @@ async function parseXhsNote(input) {
   try {
     state = readInitialState(html);
   } catch (error) {
-    console.error(
-      'Cannot parse initial state:',
-      error.message
-    );
+    console.error('Cannot parse initial state:', error.message);
   }
 
-  let noteData =
+  let data =
     state?.noteData?.data?.noteData ||
     state?.noteData?.normalNotePreloadData ||
     state?.noteData?.data?.note ||
@@ -351,7 +296,7 @@ async function parseXhsNote(input) {
     state?.note?.noteData ||
     state?.noteData;
 
-  if (!noteData) {
+  if (!data) {
     const title =
       readMeta(html, 'og:title') ||
       html.match(/<title[^>]*>(.*?)<\/title>/i)?.[1] ||
@@ -365,27 +310,25 @@ async function parseXhsNote(input) {
     const image = readMeta(html, 'og:image');
 
     if (title || desc || image) {
-      noteData = {
+      data = {
         title,
         desc,
         user: {},
-        imageList: image
-          ? [{ url: image }]
-          : [],
+        imageList: image ? [{ url: image }] : [],
         comments: []
       };
     }
   }
 
-  if (!noteData) {
+  if (!data) {
     throw new Error(
       'Cannot find note data. The note may require login or may be unavailable.'
     );
   }
 
   const images = [
-    ...(noteData.imageList || []),
-    ...(noteData.images || [])
+    ...(data.imageList || []),
+    ...(data.images || [])
   ]
     .map((image) => {
       if (typeof image === 'string') {
@@ -400,9 +343,7 @@ async function parseXhsNote(input) {
     })
     .filter(Boolean);
 
-  const rawComments = findComments(noteData, state);
-
-  const comments = rawComments
+  const comments = findComments(data, state)
     .slice(0, 50)
     .map((comment) => ({
       user:
@@ -420,69 +361,55 @@ async function parseXhsNote(input) {
     .filter((comment) => comment.content);
 
   return {
-    url: resolvedUrl.toString(),
+    url: finalUrl.toString(),
     noteId,
-    title: noteData.title || '',
+    title: data.title || '',
     author:
-      noteData.user?.nickname ||
-      noteData.author?.nickname ||
-      noteData.author ||
+      data.user?.nickname ||
+      data.author?.nickname ||
+      data.author ||
       '',
     desc:
-      noteData.desc ||
-      noteData.description ||
-      noteData.noteDesc ||
-      noteData.content ||
+      data.desc ||
+      data.description ||
+      data.noteDesc ||
+      data.content ||
       '',
     images,
     imageCount: images.length,
-    likedCount:
-      noteData.likedCount ||
-      noteData.liked_count ||
-      0,
-    commentCount:
-      noteData.commentCount ||
-      noteData.comment_count ||
-      0,
+    likedCount: data.likedCount || data.liked_count || 0,
+    commentCount: data.commentCount || data.comment_count || 0,
     collectedCount:
-      noteData.collectedCount ||
-      noteData.collected_count ||
+      data.collectedCount ||
+      data.collected_count ||
       0,
     comments
   };
 }
 
-async function downloadImageAsData(url) {
+async function downloadImage(url) {
   const imageUrl = normalizeUrl(url);
 
   if (!imageUrl || !isAllowedXhsHost(imageUrl.hostname)) {
     return null;
   }
 
-  const response = await fetchWithTimeout(
-    imageUrl.toString(),
-    {
-      headers: {
-        Referer: 'https://www.xiaohongshu.com/',
-        Origin: 'https://www.xiaohongshu.com',
-        'User-Agent':
-          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
-      }
+  const response = await request(imageUrl.toString(), {
+    headers: {
+      Referer: 'https://www.xiaohongshu.com/',
+      Origin: 'https://www.xiaohongshu.com',
+      'User-Agent':
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
     }
-  );
+  });
 
   if (!response.ok) {
     return null;
   }
 
-  const contentLength = Number(
-    response.headers.get('content-length')
-  );
+  const size = Number(response.headers.get('content-length'));
 
-  if (
-    Number.isFinite(contentLength) &&
-    contentLength > MAX_IMAGE_BYTES
-  ) {
+  if (Number.isFinite(size) && size > MAX_IMAGE_BYTES) {
     return null;
   }
 
@@ -493,8 +420,7 @@ async function downloadImageAsData(url) {
   }
 
   const mime =
-    response.headers.get('content-type') ||
-    'image/jpeg';
+    response.headers.get('content-type') || 'image/jpeg';
 
   const base64 = buffer.toString('base64');
 
@@ -506,41 +432,60 @@ async function downloadImageAsData(url) {
   };
 }
 
-function mcpText(note) {
+function noteText(note) {
   const comments = note.comments
     .map((comment) => {
       return `${comment.user || '匿名'}：${comment.content}`;
     })
     .join('\n');
 
-  const lines = [
-    '以下内容已由服务器从小红书页面抓取，请直接阅读，不要尝试打开原链接。',
+  const result = [
+    '以下内容已由服务器抓取，请直接阅读，不要尝试打开原链接。',
     `标题：${note.title || '（空）'}`
   ];
 
   if (note.author) {
-    lines.push(`作者：${note.author}`);
+    result.push(`作者：${note.author}`);
   }
 
   if (note.desc) {
-    lines.push(`正文：${note.desc}`);
+    result.push(`正文：${note.desc}`);
   }
 
   if (comments) {
-    lines.push(`评论区：\n${comments}`);
+    result.push(`评论区：\n${comments}`);
   }
 
-  lines.push(`图片数量：${note.images.length}`);
-  lines.push(`原链接：${note.url}`);
+  result.push(`图片数量：${note.images.length}`);
+  result.push(`原链接：${note.url}`);
 
-  return lines.join('\n');
+  return result.join('\n');
 }
 
-async function handleMcp(req, res) {
-  const authorization = req.headers.authorization || '';
+function jsonRpc(res, id, result) {
+  res.json({
+    jsonrpc: '2.0',
+    id,
+    result
+  });
+}
+
+function jsonRpcError(res, id, code, message) {
+  res.status(200).json({
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: {
+      code,
+      message
+    }
+  });
+}
+
+async function mcpHandler(req, res) {
+  const auth = req.headers.authorization || '';
 
   if (!PROXY_API_KEY) {
-    return sendJsonRpcError(
+    return jsonRpcError(
       res,
       req.body?.id,
       -32000,
@@ -548,8 +493,8 @@ async function handleMcp(req, res) {
     );
   }
 
-  if (authorization !== `Bearer ${PROXY_API_KEY}`) {
-    return sendJsonRpcError(
+  if (auth !== `Bearer ${PROXY_API_KEY}`) {
+    return jsonRpcError(
       res,
       req.body?.id,
       -32001,
@@ -571,10 +516,8 @@ async function handleMcp(req, res) {
   }
 
   if (method === 'initialize') {
-    return sendJsonRpc(res, id, {
-      protocolVersion:
-        params.protocolVersion ||
-        '2025-06-18',
+    return jsonRpc(res, id, {
+      protocolVersion: params.protocolVersion || '2025-06-18',
       capabilities: {
         tools: {}
       },
@@ -586,28 +529,26 @@ async function handleMcp(req, res) {
   }
 
   if (method === 'ping') {
-    return sendJsonRpc(res, id, {});
+    return jsonRpc(res, id, {});
   }
 
   if (method === 'tools/list') {
-    return sendJsonRpc(res, id, {
+    return jsonRpc(res, id, {
       tools: [
         {
           name: 'xhs_parse',
           description:
-            '读取小红书分享文本或链接，返回标题、正文、作者、图片和评论。',
+            '解析小红书分享文本或链接，返回标题、正文、作者、图片和评论。',
           inputSchema: {
             type: 'object',
             properties: {
               url: {
                 type: 'string',
-                description:
-                  '小红书分享文本或链接'
+                description: '小红书分享文本或链接'
               },
               includeImages: {
                 type: 'boolean',
-                description:
-                  '是否返回图片，默认 true'
+                description: '是否返回图片，默认 true'
               }
             },
             required: ['url']
@@ -619,7 +560,7 @@ async function handleMcp(req, res) {
 
   if (method === 'tools/call') {
     if (params.name !== 'xhs_parse') {
-      return sendJsonRpcError(
+      return jsonRpcError(
         res,
         id,
         -32602,
@@ -628,36 +569,27 @@ async function handleMcp(req, res) {
     }
 
     try {
-      const url = params.arguments?.url;
-
-      const note = await parseXhsNote(url);
-
-      if (!note) {
-        throw new Error(
-          'Invalid Xiaohongshu URL'
-        );
-      }
-
-      const includeImages =
-        params.arguments?.includeImages !== false;
+      const note = await parseXhs(
+        params.arguments?.url
+      );
 
       const content = [
         {
           type: 'text',
-          text: mcpText(note)
+          text: noteText(note)
         }
       ];
 
-      if (includeImages) {
-        const imageData = (
+      if (params.arguments?.includeImages !== false) {
+        const images = (
           await Promise.all(
             note.images
               .slice(0, 10)
-              .map(downloadImageAsData)
+              .map(downloadImage)
           )
         ).filter(Boolean);
 
-        for (const image of imageData) {
+        for (const image of images) {
           content.push({
             type: 'image',
             data: image.base64,
@@ -666,14 +598,14 @@ async function handleMcp(req, res) {
         }
       }
 
-      return sendJsonRpc(res, id, {
+      return jsonRpc(res, id, {
         content,
         structuredContent: {
           note
         }
       });
     } catch (error) {
-      return sendJsonRpc(res, id, {
+      return jsonRpc(res, id, {
         isError: true,
         content: [
           {
@@ -685,7 +617,7 @@ async function handleMcp(req, res) {
     }
   }
 
-  return sendJsonRpcError(
+  return jsonRpcError(
     res,
     id,
     -32601,
@@ -693,80 +625,14 @@ async function handleMcp(req, res) {
   );
 }
 
-async function getXhsAiContent(url) {
-  const note = await parseXhsNote(url);
-
-  const imageResults = await Promise.all(
-    note.images
-      .slice(0, MAX_IMAGE_COUNT)
-      .map(downloadImageAsData)
-  );
-
-  return {
-    text: [
-      '以下内容已经由服务器成功抓取，请直接阅读，不要打开原链接。',
-      `标题：${note.title}`,
-      `作者：${note.author}`,
-      `正文：${note.desc}`,
-      `评论区：${note.comments
-        .map((comment) => {
-          return `${comment.user}：${comment.content}`;
-        })
-        .join('；')}`,
-      `原链接：${note.url}`
-    ].join('\n'),
-    images: imageResults
-      .filter(Boolean)
-      .map((image) => ({
-        type: 'image_url',
-        image_url: {
-          url: image.dataUrl
-        }
-      }))
-  };
-}
-
-function parseErrorStatus(message) {
-  if (
-    message.includes('Invalid') ||
-    message.includes('Only Xiaohongshu')
-  ) {
-    return 400;
-  }
-
-  if (
-    message.includes('HTTP 401') ||
-    message.includes('HTTP 403')
-  ) {
-    return 502;
-  }
-
-  if (
-    message.includes('require login') ||
-    message.includes('deleted')
-  ) {
-    return 404;
-  }
-
-  return 502;
-}
-
-async function handleParse(req, res) {
+async function parseHandler(req, res) {
   try {
     const url =
       req.method === 'GET'
         ? req.query.url
         : req.body.url;
 
-    const note = await parseXhsNote(url);
-
-    if (!note) {
-      return res.status(400).json({
-        ok: false,
-        error: 'Invalid Xiaohongshu URL'
-      });
-    }
-
+    const note = await parseXhs(url);
     const includeImages =
       req.method === 'GET'
         ? req.query.includeImages !== 'false'
@@ -776,8 +642,8 @@ async function handleParse(req, res) {
       ? (
           await Promise.all(
             note.images
-              .slice(0, MAX_IMAGE_COUNT)
-              .map(downloadImageAsData)
+              .slice(0, MAX_IMAGES)
+              .map(downloadImage)
           )
         ).filter(Boolean)
       : [];
@@ -790,63 +656,32 @@ async function handleParse(req, res) {
       }
     });
   } catch (error) {
-    console.error(
-      'Error parsing xhs note:',
-      error
-    );
-
-    res.status(parseErrorStatus(error.message)).json({
+    res.status(502).json({
       ok: false,
       error: error.message
     });
   }
 }
 
-app.get(
-  '/api/parse',
-  requireProxyKey,
-  handleParse
-);
-
-app.post(
-  '/api/parse',
-  requireProxyKey,
-  handleParse
-);
-
-app.post('/api/xhs-card', async (req, res) => {
+async function xhsCardHandler(req, res) {
   try {
-    const note = await parseXhsNote(
-      req.body.url
-    );
-
-    if (!note) {
-      return res.status(400).json({
-        error: 'Invalid Xiaohongshu URL'
-      });
-    }
+    const note = await parseXhs(req.body.url);
 
     res.json({
       ok: true,
       note
     });
   } catch (error) {
-    console.error(
-      'Error fetching xhs card:',
-      error
-    );
-
-    res.status(parseErrorStatus(error.message)).json({
+    res.status(502).json({
+      ok: false,
       error: error.message
     });
   }
-});
+}
 
-app.post('/api/xhs-images', async (req, res) => {
+async function xhsImagesHandler(req, res) {
   try {
-    const {
-      urls
-    } = req.body;
+    const urls = req.body.urls;
 
     if (!Array.isArray(urls)) {
       return res.status(400).json({
@@ -855,24 +690,20 @@ app.post('/api/xhs-images', async (req, res) => {
     }
 
     const images = await Promise.all(
-      urls
-        .slice(0, MAX_IMAGE_COUNT)
-        .map(async (url) => {
-          const image = await downloadImageAsData(url);
+      urls.slice(0, MAX_IMAGES).map(async (url) => {
+        const image = await downloadImage(url);
 
-          if (!image) {
-            return {
+        return image
+          ? {
+              url: image.url,
+              mime: image.mime,
+              base64: image.base64
+            }
+          : {
               url,
               error: 'Unable to download image'
             };
-          }
-
-          return {
-            url: image.url,
-            mime: image.mime,
-            base64: image.base64
-          };
-        })
+      })
     );
 
     res.json({
@@ -885,68 +716,80 @@ app.post('/api/xhs-images', async (req, res) => {
       error: error.message
     });
   }
-});
+}
 
-app.post('/mcp', handleMcp);
-
-async function handleAiChat(req, res) {
+async function aiChatHandler(req, res) {
   try {
-    const {
-      messages,
-      temperature = 0.7,
-      stream = false
-    } = req.body;
+    const provider = getProvider(req.path);
+    const messages = req.body.messages;
+    const temperature = req.body.temperature ?? 0.7;
+    const stream = req.body.stream === true;
 
-    const provider = getProviderConfig(req.path);
-
-    if (
-      !provider.apiKey ||
-      !provider.model
-    ) {
+    if (!provider.apiKey || !provider.model) {
       return res.status(503).json({
-        error: 'AI service is not configured for this provider.'
+        error: 'AI service is not configured'
       });
     }
 
-    if (
-      !Array.isArray(messages) ||
-      messages.length === 0
-    ) {
+    if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({
         error: 'messages must be a non-empty array'
       });
     }
 
-    const xhsUrl = extractXhsUrl(messages);
+    const xhsUrl = extractLatestMessageUrl(messages);
 
     if (xhsUrl) {
-      const xhsContent = await getXhsAiContent(xhsUrl);
+      const note = await parseXhs(xhsUrl);
+      const images = (
+        await Promise.all(
+          note.images
+            .slice(0, MAX_IMAGES)
+            .map(downloadImage)
+        )
+      ).filter(Boolean);
+
+      const comments = note.comments
+        .map((comment) => {
+          return `${comment.user || '匿名'}：${comment.content}`;
+        })
+        .join('\n');
 
       const lastUserMessage = [...messages]
         .reverse()
-        .find((message) => {
-          return message.role === 'user';
-        });
+        .find((message) => message.role === 'user');
 
       if (lastUserMessage) {
-        const originalContent =
+        const question =
           typeof lastUserMessage.content === 'string'
             ? lastUserMessage.content
-            : JSON.stringify(
-                lastUserMessage.content
-              );
+            : JSON.stringify(lastUserMessage.content);
 
         lastUserMessage.content = [
           {
             type: 'text',
-            text: `${xhsContent.text}\n\n用户问题：\n${originalContent}`
+            text: [
+              '以下内容已由服务器抓取，请直接阅读，不要打开原链接。',
+              `标题：${note.title}`,
+              `作者：${note.author}`,
+              `正文：${note.desc}`,
+              `评论区：${comments}`,
+              `原链接：${note.url}`,
+              '',
+              `用户问题：${question}`
+            ].join('\n')
           },
-          ...xhsContent.images
+          ...images.map((image) => ({
+            type: 'image_url',
+            image_url: {
+              url: image.dataUrl
+            }
+          }))
         ];
       }
     }
 
-    const response = await fetchWithTimeout(
+    const response = await request(
       `${provider.baseUrl}/chat/completions`,
       {
         method: 'POST',
@@ -964,138 +807,87 @@ async function handleAiChat(req, res) {
     );
 
     if (!response.ok) {
-      const errorText = await response.text();
-
       return res.status(502).json({
-        error:
-          errorText ||
-          `AI service returned HTTP ${response.status}`
+        error: await response.text()
       });
     }
 
     if (stream) {
-      res.statusCode = response.status;
+      res.status(response.status);
       res.setHeader(
         'Content-Type',
-        response.headers.get('content-type') ||
-          'text/event-stream'
+        response.headers.get('content-type') || 'text/event-stream'
       );
-      res.setHeader(
-        'Cache-Control',
-        'no-cache'
-      );
-      res.setHeader(
-        'Connection',
-        'keep-alive'
-      );
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
 
       response.body.pipe(res);
       return;
     }
 
-    const result = await response.json();
-    res.json(result);
+    res.json(await response.json());
   } catch (error) {
-    console.error(
-      'Error calling AI service:',
-      error
-    );
-
     res.status(500).json({
       error:
         error.name === 'AbortError'
-          ? 'AI request timed out'
+          ? 'Request timed out'
           : error.message
     });
   }
 }
 
-app.post('/api/chat', handleAiChat);
+app.get('/api/parse', requireProxyKey, parseHandler);
+app.post('/api/parse', requireProxyKey, parseHandler);
+app.post('/api/xhs-card', xhsCardHandler);
+app.post('/api/xhs-images', xhsImagesHandler);
 
-app.post(
-  '/v1/chat/completions',
-  requireProxyKey,
-  handleAiChat
-);
+app.post('/mcp', mcpHandler);
 
-app.post(
-  '/v1/deepseek/chat/completions',
-  requireProxyKey,
-  handleAiChat
-);
+app.post('/api/chat', aiChatHandler);
+app.post('/v1/chat/completions', requireProxyKey, aiChatHandler);
+app.post('/v1/deepseek/chat/completions', requireProxyKey, aiChatHandler);
+app.post('/v1/openai/chat/completions', requireProxyKey, aiChatHandler);
 
-app.post(
-  '/v1/openai/chat/completions',
-  requireProxyKey,
-  handleAiChat
-);
+app.get('/v1/models', requireProxyKey, (req, res) => {
+  const provider = getProvider(req.path);
 
-app.get(
-  '/v1/models',
-  requireProxyKey,
-  (req, res) => {
-    const provider = getProviderConfig(req.path);
+  res.json({
+    object: 'list',
+    data: provider.model
+      ? [{ id: provider.model, object: 'model', owned_by: 'custom' }]
+      : []
+  });
+});
 
-    res.json({
-      object: 'list',
-      data: provider.model
-        ? [
-            {
-              id: provider.model,
-              object: 'model',
-              owned_by: 'custom'
-            }
-          ]
-        : []
-    });
-  }
-);
+app.get('/v1/deepseek/models', requireProxyKey, (req, res) => {
+  const model = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
 
-app.get(
-  '/v1/deepseek/models',
-  requireProxyKey,
-  (req, res) => {
-    const provider = getProviderConfig(
-      '/v1/deepseek'
-    );
+  res.json({
+    object: 'list',
+    data: [
+      {
+        id: model,
+        object: 'model',
+        owned_by: 'deepseek'
+      }
+    ]
+  });
+});
 
-    res.json({
-      object: 'list',
-      data: provider.model
-        ? [
-            {
-              id: provider.model,
-              object: 'model',
-              owned_by: 'deepseek'
-            }
-          ]
-        : []
-    });
-  }
-);
+app.get('/v1/openai/models', requireProxyKey, (req, res) => {
+  const model = process.env.OPENAI_MODEL || '';
 
-app.get(
-  '/v1/openai/models',
-  requireProxyKey,
-  (req, res) => {
-    const provider = getProviderConfig(
-      '/v1/openai'
-    );
-
-    res.json({
-      object: 'list',
-      data: provider.model
-        ? [
-            {
-              id: provider.model,
-              object: 'model',
-              owned_by: 'openai'
-            }
-          ]
-        : []
-    });
-  }
-);
+  res.json({
+    object: 'list',
+    data: [
+      {
+        id: model,
+        object: 'model',
+        owned_by: 'openai'
+      }
+    ]
+  });
+});
 
 app.get('/', (req, res) => {
   res.json({
@@ -1105,7 +897,5 @@ app.get('/', (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(
-    `Server running on port ${PORT}`
-  );
+  console.log(`Server running on port ${PORT}`);
 });
